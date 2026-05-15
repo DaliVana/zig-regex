@@ -10,6 +10,7 @@ test "iterator: basic iteration" {
 
     const text = "123 abc 456 def 789";
     var iter = regex.iterator(text);
+    defer iter.deinit();
 
     var match1 = (try iter.next(allocator)).?;
     defer match1.deinit(allocator);
@@ -34,6 +35,7 @@ test "iterator: empty input" {
 
     const text = "";
     var iter = regex.iterator(text);
+    defer iter.deinit();
 
     const no_match = try iter.next(allocator);
     try std.testing.expect(no_match == null);
@@ -46,6 +48,7 @@ test "iterator: no matches" {
 
     const text = "abc def";
     var iter = regex.iterator(text);
+    defer iter.deinit();
 
     const no_match = try iter.next(allocator);
     try std.testing.expect(no_match == null);
@@ -58,6 +61,7 @@ test "iterator: reset functionality" {
 
     const text = "hello world";
     var iter = regex.iterator(text);
+    defer iter.deinit();
 
     var match1 = (try iter.next(allocator)).?;
     defer match1.deinit(allocator);
@@ -77,6 +81,7 @@ test "iterator: captures in iteration" {
 
     const text = "user@example and admin@test";
     var iter = regex.iterator(text);
+    defer iter.deinit();
 
     var match1 = (try iter.next(allocator)).?;
     defer match1.deinit(allocator);
@@ -100,6 +105,7 @@ test "iterator: large input streaming" {
     // Simulate processing large input without loading all matches
     const text = "1 2 3 4 5 6 7 8 9 10";
     var iter = regex.iterator(text);
+    defer iter.deinit();
 
     var count: usize = 0;
     while (try iter.next(allocator)) |match| {
@@ -120,6 +126,7 @@ test "iterator: manual loop pattern" {
 
     const text = "hello world test";
     var iter = regex.iterator(text);
+    defer iter.deinit();
 
     var words = try std.ArrayList([]const u8).initCapacity(allocator, 0);
     defer {
@@ -152,6 +159,7 @@ test "iterator: memory efficiency" {
     // Iterator should not allocate all matches at once
     const text = "one two three four five";
     var iter = regex.iterator(text);
+    defer iter.deinit();
 
     // Process one match at a time
     {
@@ -176,6 +184,7 @@ test "iterator: overlapping matches prevention" {
 
     const text = "abcd";
     var iter = regex.iterator(text);
+    defer iter.deinit();
 
     var match1 = (try iter.next(allocator)).?;
     defer match1.deinit(allocator);

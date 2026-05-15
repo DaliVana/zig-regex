@@ -295,6 +295,7 @@ test "advanced: iterator over empty result" {
     defer regex.deinit();
 
     var iter = regex.iterator("hello world");
+    defer iter.deinit();
     const first = try iter.next(allocator);
     try std.testing.expect(first == null);
 }
@@ -305,6 +306,7 @@ test "advanced: iterator collects all matches" {
     defer regex.deinit();
 
     var iter = regex.iterator("a1b23c456");
+    defer iter.deinit();
     var count: usize = 0;
 
     while (try iter.next(allocator)) |match| {

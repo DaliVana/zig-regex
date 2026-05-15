@@ -185,6 +185,8 @@ pub const Regex = struct {
             .thompson_nfa => {
                 const nfa_mut = @constCast(&self.nfa);
                 var virtual_machine = vm.VM.init(self.allocator, nfa_mut, self.capture_count, self.flags);
+                try virtual_machine.initBuffers();
+                defer virtual_machine.deinit();
                 return try virtual_machine.isMatch(input);
             },
             .backtracking => {
@@ -213,9 +215,7 @@ pub const Regex = struct {
             .captures = captures,
         };
 
-        // Free the VM result (but not the capture text which is from input)
-        self.allocator.free(result.captures);
-
+        // result.captures aliases VM-owned memory (copied above); nothing to free.
         return match_result;
     }
 
@@ -248,6 +248,8 @@ pub const Regex = struct {
             .thompson_nfa => {
                 const nfa_mut = @constCast(&self.nfa);
                 var virtual_machine = vm.VM.init(self.allocator, nfa_mut, self.capture_count, self.flags);
+                try virtual_machine.initBuffers();
+                defer virtual_machine.deinit();
 
                 // Use literal prefix optimization if available (but not in case-insensitive mode)
                 if (self.opt_info.literal_prefix) |prefix| {
@@ -291,42 +293,45 @@ pub const Regex = struct {
         errdefer matches.deinit(allocator);
 
         var pos: usize = 0;
+
+        // Thompson path: one VM with reusable buffers for the whole scan.
+        if (self.engine_type == .thompson_nfa) {
+            const nfa_mut = @constCast(&self.nfa);
+            var virtual_machine = vm.VM.init(self.allocator, nfa_mut, self.capture_count, self.flags);
+            try virtual_machine.initBuffers();
+            defer virtual_machine.deinit();
+
+            while (pos <= input.len) {
+                // Leftmost: first position >= pos that matches (longest there).
+                var at = pos;
+                const result = while (at <= input.len) : (at += 1) {
+                    if (try virtual_machine.matchAt(input, at)) |r| break r;
+                } else break;
+
+                var captures_list = try std.ArrayList([]const u8).initCapacity(allocator, result.captures.len);
+                errdefer captures_list.deinit(allocator);
+                for (result.captures) |cap| {
+                    try captures_list.append(allocator, cap.text);
+                }
+                const captures = try captures_list.toOwnedSlice(allocator);
+
+                try matches.append(allocator, Match{
+                    .slice = input[result.start..result.end],
+                    .start = result.start,
+                    .end = result.end,
+                    .captures = captures,
+                });
+
+                // Move past this match (avoid infinite loop on zero-width matches)
+                pos = if (result.end > result.start) result.end else result.end + 1;
+            }
+
+            return matches.toOwnedSlice(allocator);
+        }
+
         while (pos < input.len) {
             switch (self.engine_type) {
-                .thompson_nfa => {
-                    const nfa_mut = @constCast(&self.nfa);
-                    var virtual_machine = vm.VM.init(self.allocator, nfa_mut, self.capture_count, self.flags);
-
-                    if (try virtual_machine.find(input[pos..])) |result| {
-                        // Adjust positions relative to original input
-                        const adjusted_start = pos + result.start;
-                        const adjusted_end = pos + result.end;
-
-                        var captures_list = try std.ArrayList([]const u8).initCapacity(allocator, result.captures.len);
-                        errdefer captures_list.deinit(allocator);
-
-                        for (result.captures) |cap| {
-                            try captures_list.append(allocator, cap.text);
-                        }
-
-                        const captures = try captures_list.toOwnedSlice(allocator);
-
-                        try matches.append(allocator, Match{
-                            .slice = input[adjusted_start..adjusted_end],
-                            .start = adjusted_start,
-                            .end = adjusted_end,
-                            .captures = captures,
-                        });
-
-                        // Free the VM result
-                        self.allocator.free(result.captures);
-
-                        // Move past this match (avoid infinite loop on zero-width matches)
-                        pos = if (adjusted_end > adjusted_start) adjusted_end else adjusted_end + 1;
-                    } else {
-                        break;
-                    }
-                },
+                .thompson_nfa => unreachable,
                 .backtracking => {
                     const engine_mut = @constCast(&self.backtrack_engine.?);
                     if (engine_mut.find(input[pos..])) |result| {
@@ -506,6 +511,9 @@ pub const Regex = struct {
         input: []const u8,
         pos: usize,
         done: bool,
+        /// Lazily-created Thompson VM whose scratch buffers are reused across
+        /// every `next()` call. Freed by `deinit`.
+        vm_state: ?vm.VM = null,
 
         pub fn init(regex: *const Regex, input: []const u8) MatchIterator {
             return .{
@@ -513,7 +521,17 @@ pub const Regex = struct {
                 .input = input,
                 .pos = 0,
                 .done = false,
+                .vm_state = null,
             };
+        }
+
+        /// Release the iterator's reusable VM buffers. Safe to call once the
+        /// iterator is no longer used (idempotent).
+        pub fn deinit(self: *MatchIterator) void {
+            if (self.vm_state) |*v| {
+                v.deinit();
+                self.vm_state = null;
+            }
         }
 
         /// Get the next match, or null if no more matches
@@ -523,13 +541,18 @@ pub const Regex = struct {
             while (self.pos <= self.input.len) {
                 switch (self.regex.engine_type) {
                     .thompson_nfa => {
-                        const nfa_mut = @constCast(&self.regex.nfa);
-                        var virtual_machine = vm.VM.init(
-                            allocator,
-                            nfa_mut,
-                            self.regex.capture_count,
-                            self.regex.flags,
-                        );
+                        if (self.vm_state == null) {
+                            const nfa_mut = @constCast(&self.regex.nfa);
+                            var v = vm.VM.init(
+                                allocator,
+                                nfa_mut,
+                                self.regex.capture_count,
+                                self.regex.flags,
+                            );
+                            try v.initBuffers();
+                            self.vm_state = v;
+                        }
+                        const virtual_machine = &self.vm_state.?;
 
                         if (try virtual_machine.matchAt(self.input, self.pos)) |result| {
                             const adjusted_start = result.start;
@@ -544,9 +567,7 @@ pub const Regex = struct {
                             }
 
                             const captures = try captures_list.toOwnedSlice(allocator);
-
-                            // Free the VM result
-                            allocator.free(result.captures);
+                            // result.captures aliases VM-owned memory (copied above).
 
                             const match_result = Match{
                                 .slice = self.input[adjusted_start..adjusted_end],
@@ -602,6 +623,10 @@ pub const Regex = struct {
             }
 
             self.done = true;
+            // Exhausted: release the reusable VM so the common
+            // `while (it.next()) |m|` pattern is leak-free without an explicit
+            // deinit. `deinit` stays available/idempotent for early stops.
+            self.deinit();
             return null;
         }
 
