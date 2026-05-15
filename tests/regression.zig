@@ -267,3 +267,120 @@ test "regression: findAll scales linearly (no O(n^2) blowup)" {
     try std.testing.expect(r1.ns > 0);
     try std.testing.expect(r2.ns * 10 < r1.ns * 30); // r2/r1 < 3.0
 }
+
+// --- Pike-VM rebuild (perf): semantics must be unchanged ---
+//
+// Locks the correctness invariants the buffer-reuse + sparse-set dedup +
+// memchr-prefilter rebuild could plausibly have broken: capture-slot
+// aliasing across the reused VM buffer, first-writer-wins dedup keeping the
+// right group spans, greedy/leftmost-longest, and the prefilter not dropping
+// or shifting matches.
+
+test "regression: captures correct after VM-buffer reuse" {
+    const allocator = std.testing.allocator;
+    var re = try Regex.compile(allocator, "(\\d{4})-(\\d{2})-(\\d{2})");
+    defer re.deinit();
+
+    // Same compiled regex reused across calls (buffers reused) — each must
+    // report its own captures, no bleed from the previous match.
+    const inputs = [_][]const u8{ "x 2024-09-30 y", "2001-01-02", "ts=1999-12-31!" };
+    const expect = [_][3][]const u8{
+        .{ "2024", "09", "30" },
+        .{ "2001", "01", "02" },
+        .{ "1999", "12", "31" },
+    };
+    for (inputs, expect) |input, exp| {
+        var m = (try re.find(input)).?;
+        defer m.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 3), m.captures.len);
+        try std.testing.expectEqualStrings(exp[0], m.captures[0]);
+        try std.testing.expectEqualStrings(exp[1], m.captures[1]);
+        try std.testing.expectEqualStrings(exp[2], m.captures[2]);
+    }
+}
+
+test "regression: greedy leftmost-longest unchanged" {
+    const allocator = std.testing.allocator;
+    {
+        var re = try Regex.compile(allocator, "a|ab|abc");
+        defer re.deinit();
+        for ([_]struct { i: []const u8, e: []const u8 }{
+            .{ .i = "abcd", .e = "abc" },
+            .{ .i = "abx", .e = "ab" },
+            .{ .i = "ax", .e = "a" },
+        }) |c| {
+            var m = (try re.find(c.i)).?;
+            defer m.deinit(allocator);
+            try std.testing.expectEqualStrings(c.e, m.slice);
+        }
+    }
+    {
+        var re = try Regex.compile(allocator, "(ab)+");
+        defer re.deinit();
+        var m = (try re.find("ababab tail")).?;
+        defer m.deinit(allocator);
+        try std.testing.expectEqualStrings("ababab", m.slice);
+        try std.testing.expectEqualStrings("ab", m.captures[0]); // last iteration
+    }
+}
+
+test "regression: dedup keeps first-priority capture" {
+    const allocator = std.testing.allocator;
+    var re = try Regex.compile(allocator, "(abc|abd)e");
+    defer re.deinit();
+
+    var m1 = (try re.find("zz abce")).?;
+    defer m1.deinit(allocator);
+    try std.testing.expectEqualStrings("abce", m1.slice);
+    try std.testing.expectEqualStrings("abc", m1.captures[0]);
+
+    var m2 = (try re.find("abde")).?;
+    defer m2.deinit(allocator);
+    try std.testing.expectEqualStrings("abde", m2.slice);
+    try std.testing.expectEqualStrings("abd", m2.captures[0]);
+}
+
+test "regression: literal-prefix prefilter finds every match" {
+    const allocator = std.testing.allocator;
+
+    // "Sherlock<3 digits>" every 64 bytes, '.' filler — exercises the
+    // memchr prefilter (prefix "Sherlock") + matchAt at each hit.
+    const n: usize = 8 * 1024;
+    const buf = try allocator.alloc(u8, n);
+    defer allocator.free(buf);
+    @memset(buf, '.');
+    var expected: usize = 0;
+    var i: usize = 0;
+    while (i + 11 <= n) : (i += 64) {
+        @memcpy(buf[i .. i + 8], "Sherlock");
+        @memcpy(buf[i + 8 .. i + 11], "123");
+        expected += 1;
+    }
+
+    var re = try Regex.compile(allocator, "Sherlock\\d+");
+    defer re.deinit();
+
+    const ms = try re.findAll(allocator, buf);
+    defer {
+        for (ms) |*m| {
+            var mm = m.*;
+            mm.deinit(allocator);
+        }
+        allocator.free(ms);
+    }
+    try std.testing.expectEqual(expected, ms.len);
+    try std.testing.expectEqual(@as(usize, 0), ms[0].start);
+    try std.testing.expectEqualStrings("Sherlock123", ms[0].slice);
+
+    // Iterator path must agree with findAll (also prefiltered).
+    var it = re.iterator(buf);
+    defer it.deinit();
+    var count: usize = 0;
+    while (try it.next(allocator)) |match| {
+        var mm = match;
+        defer mm.deinit(allocator);
+        try std.testing.expectEqualStrings("Sherlock123", mm.slice);
+        count += 1;
+    }
+    try std.testing.expectEqual(expected, count);
+}
