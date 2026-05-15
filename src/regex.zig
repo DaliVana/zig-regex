@@ -310,7 +310,10 @@ pub const Regex = struct {
             else
                 null;
 
-            while (pos <= input.len) {
+            // NOTE: `pos < input.len` (not `<=`) intentionally mirrors the
+            // backtracking branch below and the pre-rebuild behavior, so both
+            // engines agree on zero-width end-of-input matches in findAll.
+            while (pos < input.len) {
                 // Leftmost: first position >= pos that matches (longest there).
                 var found: ?vm.MatchResult = null;
                 if (prefix_opt) |p| {
@@ -325,7 +328,7 @@ pub const Regex = struct {
                     }
                 } else {
                     var at = pos;
-                    while (at <= input.len) : (at += 1) {
+                    while (at < input.len) : (at += 1) {
                         if (try virtual_machine.matchAt(input, at)) |r| {
                             found = r;
                             break;
@@ -531,7 +534,13 @@ pub const Regex = struct {
         return result;
     }
 
-    /// Iterator for lazy matching - yields matches one at a time
+    /// Iterator for lazy matching - yields matches one at a time.
+    ///
+    /// CONTRACT: the `allocator` passed to `next()` owns the iterator's
+    /// reusable VM scratch, which is created on the first `next()` and lives
+    /// until `deinit()` (or natural exhaustion). It MUST therefore be the same
+    /// allocator on every `next()` call and outlive the iterator — do not pass
+    /// a per-call/arena allocator that is reset or swapped between calls.
     pub const MatchIterator = struct {
         regex: *const Regex,
         input: []const u8,
@@ -540,6 +549,8 @@ pub const Regex = struct {
         /// Lazily-created Thompson VM whose scratch buffers are reused across
         /// every `next()` call. Freed by `deinit`.
         vm_state: ?vm.VM = null,
+        /// Allocator pinned on first `next()`; enforced for subsequent calls.
+        vm_alloc: ?std.mem.Allocator = null,
 
         pub fn init(regex: *const Regex, input: []const u8) MatchIterator {
             return .{
@@ -548,6 +559,7 @@ pub const Regex = struct {
                 .pos = 0,
                 .done = false,
                 .vm_state = null,
+                .vm_alloc = null,
             };
         }
 
@@ -558,6 +570,7 @@ pub const Regex = struct {
                 v.deinit();
                 self.vm_state = null;
             }
+            self.vm_alloc = null;
         }
 
         /// Get the next match, or null if no more matches
@@ -577,6 +590,13 @@ pub const Regex = struct {
                             );
                             try v.initBuffers();
                             self.vm_state = v;
+                            self.vm_alloc = allocator;
+                        } else {
+                            // The persistent VM scratch is owned by the
+                            // allocator pinned on the first next(); passing a
+                            // different one between calls is a use error.
+                            std.debug.assert(self.vm_alloc.?.ptr == allocator.ptr and
+                                self.vm_alloc.?.vtable == allocator.vtable);
                         }
                         const virtual_machine = &self.vm_state.?;
 

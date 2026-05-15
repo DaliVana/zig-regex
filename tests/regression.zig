@@ -195,8 +195,10 @@ fn monotonicNs() u64 {
         .macos, .ios, .tvos, .watchos, .visionos => .UPTIME_RAW,
         else => .MONOTONIC,
     };
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(clk, &ts);
+    // Zero-init so a failed clock_gettime yields a defined value (0) rather
+    // than reading undefined memory; surface failure instead of ignoring it.
+    var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+    if (std.c.clock_gettime(clk, &ts) != 0) return 0;
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 }
 
