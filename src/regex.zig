@@ -8,6 +8,12 @@ const common = @import("common.zig");
 const optimizer = @import("optimizer.zig");
 const backtrack = @import("backtrack.zig");
 
+/// O(1) membership test for the 256-bit first-byte prefilter set
+/// (`optimizer.OptimizationInfo.first_byte_set`).
+inline fn byteInSet(set: *const [32]u8, c: u8) bool {
+    return (set[c >> 3] & (@as(u8, 1) << @as(u3, @intCast(c & 7)))) != 0;
+}
+
 /// Represents a match result from a regex operation
 pub const Match = struct {
     /// The matched substring
@@ -81,6 +87,24 @@ pub const Regex = struct {
         var opt = optimizer.Optimizer.init(allocator);
         var opt_info = try opt.analyze(tree.root);
         errdefer opt_info.deinit(allocator);
+
+        // The first-byte prefilter set is computed case-sensitively; under
+        // case-insensitive matching a match may start with either case, so
+        // fold the opposite-case letter into the set whenever either is
+        // present. (The literal-prefix prefilter is disabled under -i
+        // elsewhere; this set still applies because it is case-folded here.)
+        if (flags.case_insensitive) {
+            if (opt_info.first_byte_set) |*set| {
+                var c: u8 = 'a';
+                while (c <= 'z') : (c += 1) {
+                    const up = c - ('a' - 'A');
+                    if (byteInSet(set, c) or byteInSet(set, up)) {
+                        set[c >> 3] |= (@as(u8, 1) << @as(u3, @intCast(c & 7)));
+                        set[up >> 3] |= (@as(u8, 1) << @as(u3, @intCast(up & 7)));
+                    }
+                }
+            }
+        }
 
         // Collect named captures from AST
         var named_captures = std.StringHashMap(usize).init(allocator);
@@ -269,6 +293,21 @@ pub const Regex = struct {
                     }
                 }
 
+                // First-byte prefilter: a match must begin with a byte in
+                // this set, so skip bytes that cannot start one instead of
+                // re-running the NFA at every position. Strictly leftmost:
+                // every in-set position is still tried in order.
+                if (self.opt_info.first_byte_set) |*set| {
+                    var at: usize = 0;
+                    while (at < input.len) : (at += 1) {
+                        if (!byteInSet(set, input[at])) continue;
+                        if (try virtual_machine.matchAt(input, at)) |result| {
+                            return try self.buildMatch(input, result);
+                        }
+                    }
+                    return null;
+                }
+
                 if (try virtual_machine.find(input)) |result| {
                     return try self.buildMatch(input, result);
                 }
@@ -325,6 +364,17 @@ pub const Regex = struct {
                             break;
                         }
                         search_from = cand + 1;
+                    }
+                } else if (self.opt_info.first_byte_set) |*set| {
+                    // First-byte prefilter (no literal prefix available):
+                    // skip positions whose byte cannot start any match.
+                    var at = pos;
+                    while (at < input.len) : (at += 1) {
+                        if (!byteInSet(set, input[at])) continue;
+                        if (try virtual_machine.matchAt(input, at)) |r| {
+                            found = r;
+                            break;
+                        }
                     }
                 } else {
                     var at = pos;
@@ -612,6 +662,22 @@ pub const Regex = struct {
                                     self.deinit();
                                     return null;
                                 }
+                            }
+                        }
+
+                        // First-byte prefilter: advance to the next position
+                        // whose byte can start a match. Safe alongside the
+                        // literal-prefix skip above: the set is a superset of
+                        // the prefix's first byte, so it never skips past a
+                        // prefix occurrence.
+                        if (self.regex.opt_info.first_byte_set) |*set| {
+                            while (self.pos < self.input.len and
+                                !byteInSet(set, self.input[self.pos])) : (self.pos += 1)
+                            {}
+                            if (self.pos >= self.input.len) {
+                                self.done = true;
+                                self.deinit();
+                                return null;
                             }
                         }
 

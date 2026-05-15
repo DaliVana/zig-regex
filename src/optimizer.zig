@@ -7,6 +7,17 @@ pub const OptimizationInfo = struct {
     /// This allows skipping ahead in the input using memchr/indexOf
     literal_prefix: ?[]const u8 = null,
 
+    /// 256-bit set of bytes that any match is allowed to *start* with. When
+    /// present, the scan can skip over input bytes not in this set instead of
+    /// re-running the NFA at every position. This is a strictly necessary
+    /// condition (it never excludes a real match start), so it preserves
+    /// match semantics. Only set when the pattern cannot match empty
+    /// (min_length >= 1) and a complete, selective set could be computed —
+    /// covers quantifiers, character classes, and alternation-of-literals
+    /// (e.g. `cat|dog|bird|fish` -> {c,d,b,f}), which `literal_prefix`
+    /// cannot. Null when not computable or not selective.
+    first_byte_set: ?[32]u8 = null,
+
     /// Whether the pattern is anchored at start (^)
     anchored_start: bool = false,
 
@@ -65,7 +76,91 @@ pub const Optimizer = struct {
         info.min_length = self.calculateMinLength(root);
         info.max_length = self.calculateMaxLength(root);
 
+        // Extract the set of bytes a match may start with (prefilter). Only
+        // safe/useful when the pattern cannot match empty.
+        if (info.min_length >= 1) {
+            var set = std.mem.zeroes([32]u8);
+            const r = firstBytes(root, &set);
+            if (r.ok and !r.nullable) {
+                // Count members; an all-256 set is not selective (e.g. a
+                // negated empty class) so the prefilter would just add a
+                // useless per-byte test — skip it then.
+                var bits: usize = 0;
+                for (set) |b| bits += @popCount(b);
+                if (bits > 0 and bits < 256) {
+                    info.first_byte_set = set;
+                }
+            }
+        }
+
         return info;
+    }
+
+    const FirstResult = struct {
+        /// false => could not compute a safe selective set; do not prefilter.
+        ok: bool,
+        /// true => this node can match the empty string.
+        nullable: bool,
+    };
+
+    /// OR into `set` the bytes that `node` may legally begin a match with, and
+    /// report whether it is nullable / computable. A necessary condition only.
+    fn firstBytes(node: *ast.Node, set: *[32]u8) FirstResult {
+        switch (node.node_type) {
+            .literal => {
+                const c = node.data.literal;
+                set[c >> 3] |= (@as(u8, 1) << @as(u3, @intCast(c & 7)));
+                return .{ .ok = true, .nullable = false };
+            },
+            .char_class => {
+                var bm: [32]u8 = undefined;
+                node.data.char_class.fillBitmap(&bm);
+                for (set, 0..) |*b, i| b.* |= bm[i];
+                return .{ .ok = true, .nullable = false };
+            },
+            .concat => {
+                const concat = node.data.concat;
+                const l = firstBytes(concat.left, set);
+                if (!l.ok) return .{ .ok = false, .nullable = false };
+                if (!l.nullable) return .{ .ok = true, .nullable = false };
+                const r = firstBytes(concat.right, set);
+                if (!r.ok) return .{ .ok = false, .nullable = false };
+                return .{ .ok = true, .nullable = r.nullable };
+            },
+            .alternation => {
+                const alt = node.data.alternation;
+                const l = firstBytes(alt.left, set);
+                if (!l.ok) return .{ .ok = false, .nullable = false };
+                const r = firstBytes(alt.right, set);
+                if (!r.ok) return .{ .ok = false, .nullable = false };
+                return .{ .ok = true, .nullable = l.nullable or r.nullable };
+            },
+            .star => {
+                _ = firstBytes(node.data.star.child, set);
+                return .{ .ok = true, .nullable = true };
+            },
+            .optional => {
+                _ = firstBytes(node.data.optional.child, set);
+                return .{ .ok = true, .nullable = true };
+            },
+            .plus => {
+                const c = firstBytes(node.data.plus.child, set);
+                return .{ .ok = c.ok, .nullable = c.nullable };
+            },
+            .repeat => {
+                const rep = node.data.repeat;
+                const c = firstBytes(rep.child, set);
+                return .{ .ok = c.ok, .nullable = rep.bounds.min == 0 or c.nullable };
+            },
+            .group => return firstBytes(node.data.group.child, set),
+            // Anchors don't consume input: contribute no bytes, are nullable,
+            // so a following concat element supplies the real first bytes.
+            .anchor => return .{ .ok = true, .nullable = true },
+            .empty => return .{ .ok = true, .nullable = true },
+            // `.` matches anything (no selective set); lookaround/backref are
+            // not on the Thompson path — bail rather than risk correctness.
+            .any, .lookahead, .lookbehind, .backref => return .{ .ok = false, .nullable = false },
+        }
     }
 
     /// Try to extract a literal prefix from the pattern
