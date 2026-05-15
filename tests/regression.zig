@@ -386,3 +386,24 @@ test "regression: literal-prefix prefilter finds every match" {
     }
     try std.testing.expectEqual(expected, count);
 }
+
+// Guards the first-byte prefilter against a leftmost-longest corruption:
+// a nullable quantifier over `.` (uncomputable first set) must NOT let a
+// later concat element become the prefilter, or the scan skips the real
+// (earlier, longer) match start. Regression for the `.*x` -> {x} bug.
+test "regression: prefilter never shifts match for nullable-any prefix" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { p: []const u8, i: []const u8, e: []const u8 }{
+        .{ .p = ".*x", .i = "aax", .e = "aax" },
+        .{ .p = ".?x", .i = "ax", .e = "ax" },
+        .{ .p = "(.)*x", .i = "aax", .e = "aax" },
+        .{ .p = "a*b", .i = "zzaab", .e = "aab" }, // computable child: still ok
+    };
+    for (cases) |c| {
+        var re = try Regex.compile(allocator, c.p);
+        defer re.deinit();
+        var m = (try re.find(c.i)).?;
+        defer m.deinit(allocator);
+        try std.testing.expectEqualStrings(c.e, m.slice);
+    }
+}

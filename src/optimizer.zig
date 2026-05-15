@@ -136,12 +136,15 @@ pub const Optimizer = struct {
                 return .{ .ok = true, .nullable = l.nullable or r.nullable };
             },
             .star => {
-                _ = firstBytes(node.data.star.child, set);
-                return .{ .ok = true, .nullable = true };
+                // Nullable, but when it matches >=1 the first byte is the
+                // child's first byte — so an uncomputable child (e.g. `.`)
+                // makes the whole first set unbounded. Must propagate ok.
+                const c = firstBytes(node.data.star.child, set);
+                return .{ .ok = c.ok, .nullable = true };
             },
             .optional => {
-                _ = firstBytes(node.data.optional.child, set);
-                return .{ .ok = true, .nullable = true };
+                const c = firstBytes(node.data.optional.child, set);
+                return .{ .ok = c.ok, .nullable = true };
             },
             .plus => {
                 const c = firstBytes(node.data.plus.child, set);
