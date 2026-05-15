@@ -349,10 +349,14 @@ pub const Regex = struct {
             else
                 null;
 
-            // NOTE: `pos < input.len` (not `<=`) intentionally mirrors the
-            // backtracking branch below and the pre-rebuild behavior, so both
-            // engines agree on zero-width end-of-input matches in findAll.
-            while (pos < input.len) {
+            // `pos <= input.len`: the candidate start IS `pos` here (unlike the
+            // backtracking branch, where `pos` is only a resume offset and
+            // `find()` scans its slice through EOF internally). Probing
+            // `pos == input.len` is required so zero-width patterns ($, \b,
+            // nullable quantifiers) still match at end of input, matching the
+            // non-global `find()` path and the iterator. Termination holds: a
+            // zero-width match at `input.len` advances `pos` to `input.len + 1`.
+            while (pos <= input.len) {
                 // Leftmost: first position >= pos that matches (longest there).
                 var found: ?vm.MatchResult = null;
                 if (prefix_opt) |p| {
@@ -377,8 +381,12 @@ pub const Regex = struct {
                         }
                     }
                 } else {
+                    // `at <= input.len`: try the EOF position too, so a
+                    // zero-width match at end of input is found. (The prefix
+                    // and first-byte paths above stay `< input.len`: such
+                    // patterns cannot match empty at EOF by construction.)
                     var at = pos;
-                    while (at < input.len) : (at += 1) {
+                    while (at <= input.len) : (at += 1) {
                         if (try virtual_machine.matchAt(input, at)) |r| {
                             found = r;
                             break;

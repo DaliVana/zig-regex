@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Regex = @import("regex").Regex;
+const Match = @import("regex").Match;
 const RegexError = @import("regex").RegexError;
 
 // =============================================================================
@@ -405,5 +406,71 @@ test "regression: prefilter never shifts match for nullable-any prefix" {
         var m = (try re.find(c.i)).?;
         defer m.deinit(allocator);
         try std.testing.expectEqualStrings(c.e, m.slice);
+    }
+}
+
+fn freeMatches(allocator: std.mem.Allocator, matches: []Match) void {
+    for (matches) |*m| m.deinit(allocator);
+    allocator.free(matches);
+}
+
+// Thompson findAll must probe the `pos == input.len` position so zero-width
+// patterns ($, nullable quantifiers) still match at end of input. Regression
+// for: the rebuilt scan capped at `pos < input.len`, silently dropping every
+// EOF zero-width match in findAll / replaceAll (the non-global find() path,
+// which delegates to vm.find(), was unaffected — so the engines disagreed).
+test "regression: findAll yields zero-width match at end of input" {
+    const allocator = std.testing.allocator;
+
+    // `$` on "abc": exactly one match, empty, at the EOF position.
+    {
+        var re = try Regex.compile(allocator, "$");
+        defer re.deinit();
+        const matches = try re.findAll(allocator, "abc");
+        defer freeMatches(allocator, matches);
+        try std.testing.expectEqual(@as(usize, 1), matches.len);
+        try std.testing.expectEqual(@as(usize, 3), matches[0].start);
+        try std.testing.expectEqual(@as(usize, 3), matches[0].end);
+        try std.testing.expectEqualStrings("", matches[0].slice);
+    }
+
+    // `a*` on "abc": greedy "a" at 0, then empty at 1, 2, and the EOF
+    // position 3 — the trailing EOF match is the one that used to be lost.
+    {
+        var re = try Regex.compile(allocator, "a*");
+        defer re.deinit();
+        const matches = try re.findAll(allocator, "abc");
+        defer freeMatches(allocator, matches);
+        try std.testing.expectEqual(@as(usize, 4), matches.len);
+        try std.testing.expectEqualStrings("a", matches[0].slice);
+        try std.testing.expectEqual(@as(usize, 0), matches[0].start);
+        for (1..4) |i| {
+            try std.testing.expectEqualStrings("", matches[i].slice);
+            try std.testing.expectEqual(i, matches[i].start);
+            try std.testing.expectEqual(i, matches[i].end);
+        }
+    }
+
+    // `b*` on empty input: one empty match at position 0 (the EOF position
+    // also being position 0). Previously findAll returned zero matches.
+    {
+        var re = try Regex.compile(allocator, "b*");
+        defer re.deinit();
+        const matches = try re.findAll(allocator, "");
+        defer freeMatches(allocator, matches);
+        try std.testing.expectEqual(@as(usize, 1), matches.len);
+        try std.testing.expectEqual(@as(usize, 0), matches[0].start);
+        try std.testing.expectEqual(@as(usize, 0), matches[0].end);
+        try std.testing.expectEqualStrings("", matches[0].slice);
+    }
+
+    // replaceAll is built on findAll: the EOF zero-width replacement must
+    // still be emitted (previously "abc$" -> "abc", dropping the trailing X).
+    {
+        var re = try Regex.compile(allocator, "$");
+        defer re.deinit();
+        const out = try re.replaceAll(allocator, "abc", "X");
+        defer allocator.free(out);
+        try std.testing.expectEqualStrings("abcX", out);
     }
 }
