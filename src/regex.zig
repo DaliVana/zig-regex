@@ -8,6 +8,12 @@ const common = @import("common.zig");
 const optimizer = @import("optimizer.zig");
 const backtrack = @import("backtrack.zig");
 
+/// O(1) membership test for the 256-bit first-byte prefilter set
+/// (`optimizer.OptimizationInfo.first_byte_set`).
+inline fn byteInSet(set: *const [32]u8, c: u8) bool {
+    return (set[c >> 3] & (@as(u8, 1) << @as(u3, @intCast(c & 7)))) != 0;
+}
+
 /// Represents a match result from a regex operation
 pub const Match = struct {
     /// The matched substring
@@ -81,6 +87,24 @@ pub const Regex = struct {
         var opt = optimizer.Optimizer.init(allocator);
         var opt_info = try opt.analyze(tree.root);
         errdefer opt_info.deinit(allocator);
+
+        // The first-byte prefilter set is computed case-sensitively; under
+        // case-insensitive matching a match may start with either case, so
+        // fold the opposite-case letter into the set whenever either is
+        // present. (The literal-prefix prefilter is disabled under -i
+        // elsewhere; this set still applies because it is case-folded here.)
+        if (flags.case_insensitive) {
+            if (opt_info.first_byte_set) |*set| {
+                var c: u8 = 'a';
+                while (c <= 'z') : (c += 1) {
+                    const up = c - ('a' - 'A');
+                    if (byteInSet(set, c) or byteInSet(set, up)) {
+                        set[c >> 3] |= (@as(u8, 1) << @as(u3, @intCast(c & 7)));
+                        set[up >> 3] |= (@as(u8, 1) << @as(u3, @intCast(up & 7)));
+                    }
+                }
+            }
+        }
 
         // Collect named captures from AST
         var named_captures = std.StringHashMap(usize).init(allocator);
@@ -185,6 +209,8 @@ pub const Regex = struct {
             .thompson_nfa => {
                 const nfa_mut = @constCast(&self.nfa);
                 var virtual_machine = vm.VM.init(self.allocator, nfa_mut, self.capture_count, self.flags);
+                try virtual_machine.initBuffers();
+                defer virtual_machine.deinit();
                 return try virtual_machine.isMatch(input);
             },
             .backtracking => {
@@ -213,9 +239,7 @@ pub const Regex = struct {
             .captures = captures,
         };
 
-        // Free the VM result (but not the capture text which is from input)
-        self.allocator.free(result.captures);
-
+        // result.captures aliases VM-owned memory (copied above); nothing to free.
         return match_result;
     }
 
@@ -248,6 +272,8 @@ pub const Regex = struct {
             .thompson_nfa => {
                 const nfa_mut = @constCast(&self.nfa);
                 var virtual_machine = vm.VM.init(self.allocator, nfa_mut, self.capture_count, self.flags);
+                try virtual_machine.initBuffers();
+                defer virtual_machine.deinit();
 
                 // Use literal prefix optimization if available (but not in case-insensitive mode)
                 if (self.opt_info.literal_prefix) |prefix| {
@@ -265,6 +291,21 @@ pub const Regex = struct {
                         // No prefix occurrence matched
                         return null;
                     }
+                }
+
+                // First-byte prefilter: a match must begin with a byte in
+                // this set, so skip bytes that cannot start one instead of
+                // re-running the NFA at every position. Strictly leftmost:
+                // every in-set position is still tried in order.
+                if (self.opt_info.first_byte_set) |*set| {
+                    var at: usize = 0;
+                    while (at < input.len) : (at += 1) {
+                        if (!byteInSet(set, input[at])) continue;
+                        if (try virtual_machine.matchAt(input, at)) |result| {
+                            return try self.buildMatch(input, result);
+                        }
+                    }
+                    return null;
                 }
 
                 if (try virtual_machine.find(input)) |result| {
@@ -291,42 +332,93 @@ pub const Regex = struct {
         errdefer matches.deinit(allocator);
 
         var pos: usize = 0;
+
+        // Thompson path: one VM with reusable buffers for the whole scan.
+        if (self.engine_type == .thompson_nfa) {
+            const nfa_mut = @constCast(&self.nfa);
+            var virtual_machine = vm.VM.init(self.allocator, nfa_mut, self.capture_count, self.flags);
+            try virtual_machine.initBuffers();
+            defer virtual_machine.deinit();
+
+            // Literal-prefix prefilter: a match must start with this exact
+            // substring, so skip non-matching regions with memchr/indexOf
+            // instead of trying matchAt at every position. Disabled in
+            // case-insensitive mode (the prefix is case-sensitive bytes).
+            const prefix_opt: ?[]const u8 = if (!self.flags.case_insensitive)
+                self.opt_info.literal_prefix
+            else
+                null;
+
+            // `pos <= input.len`: the candidate start IS `pos` here (unlike the
+            // backtracking branch, where `pos` is only a resume offset and
+            // `find()` scans its slice through EOF internally). Probing
+            // `pos == input.len` is required so zero-width patterns ($, \b,
+            // nullable quantifiers) still match at end of input, matching the
+            // non-global `find()` path and the iterator. Termination holds: a
+            // zero-width match at `input.len` advances `pos` to `input.len + 1`.
+            while (pos <= input.len) {
+                // Leftmost: first position >= pos that matches (longest there).
+                var found: ?vm.MatchResult = null;
+                if (prefix_opt) |p| {
+                    var search_from = pos;
+                    while (std.mem.indexOf(u8, input[search_from..], p)) |rel| {
+                        const cand = search_from + rel;
+                        if (try virtual_machine.matchAt(input, cand)) |r| {
+                            found = r;
+                            break;
+                        }
+                        search_from = cand + 1;
+                    }
+                } else if (self.opt_info.first_byte_set) |*set| {
+                    // First-byte prefilter (no literal prefix available):
+                    // skip positions whose byte cannot start any match.
+                    var at = pos;
+                    while (at < input.len) : (at += 1) {
+                        if (!byteInSet(set, input[at])) continue;
+                        if (try virtual_machine.matchAt(input, at)) |r| {
+                            found = r;
+                            break;
+                        }
+                    }
+                } else {
+                    // `at <= input.len`: try the EOF position too, so a
+                    // zero-width match at end of input is found. (The prefix
+                    // and first-byte paths above stay `< input.len`: such
+                    // patterns cannot match empty at EOF by construction.)
+                    var at = pos;
+                    while (at <= input.len) : (at += 1) {
+                        if (try virtual_machine.matchAt(input, at)) |r| {
+                            found = r;
+                            break;
+                        }
+                    }
+                }
+                const result = found orelse break;
+
+                var captures_list = try std.ArrayList([]const u8).initCapacity(allocator, result.captures.len);
+                errdefer captures_list.deinit(allocator);
+                for (result.captures) |cap| {
+                    try captures_list.append(allocator, cap.text);
+                }
+                const captures = try captures_list.toOwnedSlice(allocator);
+
+                try matches.append(allocator, Match{
+                    .slice = input[result.start..result.end],
+                    .start = result.start,
+                    .end = result.end,
+                    .captures = captures,
+                });
+
+                // Move past this match (avoid infinite loop on zero-width matches)
+                pos = if (result.end > result.start) result.end else result.end + 1;
+            }
+
+            return matches.toOwnedSlice(allocator);
+        }
+
         while (pos < input.len) {
             switch (self.engine_type) {
-                .thompson_nfa => {
-                    const nfa_mut = @constCast(&self.nfa);
-                    var virtual_machine = vm.VM.init(self.allocator, nfa_mut, self.capture_count, self.flags);
-
-                    if (try virtual_machine.find(input[pos..])) |result| {
-                        // Adjust positions relative to original input
-                        const adjusted_start = pos + result.start;
-                        const adjusted_end = pos + result.end;
-
-                        var captures_list = try std.ArrayList([]const u8).initCapacity(allocator, result.captures.len);
-                        errdefer captures_list.deinit(allocator);
-
-                        for (result.captures) |cap| {
-                            try captures_list.append(allocator, cap.text);
-                        }
-
-                        const captures = try captures_list.toOwnedSlice(allocator);
-
-                        try matches.append(allocator, Match{
-                            .slice = input[adjusted_start..adjusted_end],
-                            .start = adjusted_start,
-                            .end = adjusted_end,
-                            .captures = captures,
-                        });
-
-                        // Free the VM result
-                        self.allocator.free(result.captures);
-
-                        // Move past this match (avoid infinite loop on zero-width matches)
-                        pos = if (adjusted_end > adjusted_start) adjusted_end else adjusted_end + 1;
-                    } else {
-                        break;
-                    }
-                },
+                .thompson_nfa => unreachable,
                 .backtracking => {
                     const engine_mut = @constCast(&self.backtrack_engine.?);
                     if (engine_mut.find(input[pos..])) |result| {
@@ -500,12 +592,23 @@ pub const Regex = struct {
         return result;
     }
 
-    /// Iterator for lazy matching - yields matches one at a time
+    /// Iterator for lazy matching - yields matches one at a time.
+    ///
+    /// CONTRACT: the `allocator` passed to `next()` owns the iterator's
+    /// reusable VM scratch, which is created on the first `next()` and lives
+    /// until `deinit()` (or natural exhaustion). It MUST therefore be the same
+    /// allocator on every `next()` call and outlive the iterator — do not pass
+    /// a per-call/arena allocator that is reset or swapped between calls.
     pub const MatchIterator = struct {
         regex: *const Regex,
         input: []const u8,
         pos: usize,
         done: bool,
+        /// Lazily-created Thompson VM whose scratch buffers are reused across
+        /// every `next()` call. Freed by `deinit`.
+        vm_state: ?vm.VM = null,
+        /// Allocator pinned on first `next()`; enforced for subsequent calls.
+        vm_alloc: ?std.mem.Allocator = null,
 
         pub fn init(regex: *const Regex, input: []const u8) MatchIterator {
             return .{
@@ -513,7 +616,19 @@ pub const Regex = struct {
                 .input = input,
                 .pos = 0,
                 .done = false,
+                .vm_state = null,
+                .vm_alloc = null,
             };
+        }
+
+        /// Release the iterator's reusable VM buffers. Safe to call once the
+        /// iterator is no longer used (idempotent).
+        pub fn deinit(self: *MatchIterator) void {
+            if (self.vm_state) |*v| {
+                v.deinit();
+                self.vm_state = null;
+            }
+            self.vm_alloc = null;
         }
 
         /// Get the next match, or null if no more matches
@@ -523,13 +638,56 @@ pub const Regex = struct {
             while (self.pos <= self.input.len) {
                 switch (self.regex.engine_type) {
                     .thompson_nfa => {
-                        const nfa_mut = @constCast(&self.regex.nfa);
-                        var virtual_machine = vm.VM.init(
-                            allocator,
-                            nfa_mut,
-                            self.regex.capture_count,
-                            self.regex.flags,
-                        );
+                        if (self.vm_state == null) {
+                            const nfa_mut = @constCast(&self.regex.nfa);
+                            var v = vm.VM.init(
+                                allocator,
+                                nfa_mut,
+                                self.regex.capture_count,
+                                self.regex.flags,
+                            );
+                            try v.initBuffers();
+                            self.vm_state = v;
+                            self.vm_alloc = allocator;
+                        } else {
+                            // The persistent VM scratch is owned by the
+                            // allocator pinned on the first next(); passing a
+                            // different one between calls is a use error.
+                            std.debug.assert(self.vm_alloc.?.ptr == allocator.ptr and
+                                self.vm_alloc.?.vtable == allocator.vtable);
+                        }
+                        const virtual_machine = &self.vm_state.?;
+
+                        // Literal-prefix prefilter: skip to the next position
+                        // where the required prefix occurs (memchr), instead of
+                        // trying matchAt at every byte. Case-sensitive only.
+                        if (!self.regex.flags.case_insensitive) {
+                            if (self.regex.opt_info.literal_prefix) |p| {
+                                if (std.mem.indexOf(u8, self.input[self.pos..], p)) |rel| {
+                                    self.pos += rel;
+                                } else {
+                                    self.done = true;
+                                    self.deinit();
+                                    return null;
+                                }
+                            }
+                        }
+
+                        // First-byte prefilter: advance to the next position
+                        // whose byte can start a match. Safe alongside the
+                        // literal-prefix skip above: the set is a superset of
+                        // the prefix's first byte, so it never skips past a
+                        // prefix occurrence.
+                        if (self.regex.opt_info.first_byte_set) |*set| {
+                            while (self.pos < self.input.len and
+                                !byteInSet(set, self.input[self.pos])) : (self.pos += 1)
+                            {}
+                            if (self.pos >= self.input.len) {
+                                self.done = true;
+                                self.deinit();
+                                return null;
+                            }
+                        }
 
                         if (try virtual_machine.matchAt(self.input, self.pos)) |result| {
                             const adjusted_start = result.start;
@@ -544,9 +702,7 @@ pub const Regex = struct {
                             }
 
                             const captures = try captures_list.toOwnedSlice(allocator);
-
-                            // Free the VM result
-                            allocator.free(result.captures);
+                            // result.captures aliases VM-owned memory (copied above).
 
                             const match_result = Match{
                                 .slice = self.input[adjusted_start..adjusted_end],
@@ -602,6 +758,10 @@ pub const Regex = struct {
             }
 
             self.done = true;
+            // Exhausted: release the reusable VM so the common
+            // `while (it.next()) |m|` pattern is leak-free without an explicit
+            // deinit. `deinit` stays available/idempotent for early stops.
+            self.deinit();
             return null;
         }
 

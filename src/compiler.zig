@@ -51,12 +51,18 @@ pub const Transition = struct {
     pub fn charClass(allocator: std.mem.Allocator, class: common.CharClass, to: StateId) !Transition {
         // Duplicate the ranges so we own them and can free them later
         const ranges_copy = try allocator.dupe(common.CharRange, class.ranges);
+        errdefer allocator.free(ranges_copy);
+        // Precompute a 256-bit membership bitmap so the per-byte test in the
+        // VM hot loop is O(1) instead of an O(ranges) scan + negation.
+        const bitmap = try allocator.create([32]u8);
+        class.fillBitmap(bitmap);
         return .{
             .transition_type = .char_class,
             .to = to,
             .data = .{ .char_class = .{
                 .ranges = ranges_copy,
                 .negated = class.negated,
+                .bitmap = bitmap,
             }},
         };
     }
@@ -101,6 +107,9 @@ pub const State = struct {
         for (self.transitions.items) |transition| {
             if (transition.transition_type == .char_class) {
                 self.allocator.free(transition.data.char_class.ranges);
+                if (transition.data.char_class.bitmap) |bm| {
+                    self.allocator.destroy(@constCast(bm));
+                }
             }
         }
         self.transitions.deinit(self.allocator);

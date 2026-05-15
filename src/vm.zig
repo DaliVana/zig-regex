@@ -10,56 +10,94 @@ pub const Capture = struct {
     text: []const u8,
 };
 
-/// Result of a successful match
+/// Result of a successful match.
+///
+/// NOTE: `captures` aliases a buffer owned by the `VM` and is only valid until
+/// the next `matchAt` call on that VM. Consumers must copy what they need
+/// before re-driving the VM. `deinit` is intentionally a no-op kept for
+/// source compatibility with existing call sites (the VM owns the memory).
 pub const MatchResult = struct {
     start: usize,
     end: usize,
     captures: []Capture,
 
     pub fn deinit(self: *MatchResult, allocator: std.mem.Allocator) void {
-        allocator.free(self.captures);
+        _ = self;
+        _ = allocator;
     }
 };
 
-/// Thread in the NFA simulation (represents a possible execution path)
+/// A live NFA simulation path. After the Pike-VM rebuild a thread is just its
+/// NFA state id — its capture slots live in the VM's flat `slots` pool, indexed
+/// by (half, position-in-list), so there is no per-thread heap allocation.
 const Thread = struct {
     state: compiler.StateId,
-    capture_starts: []?usize,
-    capture_ends: []?usize,
+};
 
-    pub fn init(allocator: std.mem.Allocator, state: compiler.StateId, num_captures: usize) !Thread {
-        const starts = try allocator.alloc(?usize, num_captures);
-        const ends = try allocator.alloc(?usize, num_captures);
+/// Sentinel for "capture slot not set" (replaces `?usize` to avoid optional
+/// overhead in the hottest array).
+const NO_SLOT: usize = std.math.maxInt(usize);
 
-        @memset(starts, null);
-        @memset(ends, null);
+/// Sparse set over NFA state ids (Russ Cox / research.swtch.com/sparse).
+/// O(1) add/contains/clear with no per-step memset — it deliberately relies on
+/// the `dense[idx] == s` guard so the backing arrays never need initialization.
+const SparseSet = struct {
+    dense: []u32,
+    sparse: []u32,
+    len: usize = 0,
 
+    fn init(allocator: std.mem.Allocator, n: usize) !SparseSet {
         return .{
-            .state = state,
-            .capture_starts = starts,
-            .capture_ends = ends,
+            .dense = try allocator.alloc(u32, @max(1, n)),
+            .sparse = try allocator.alloc(u32, @max(1, n)),
+            .len = 0,
         };
     }
 
-    pub fn deinit(self: *Thread, allocator: std.mem.Allocator) void {
-        allocator.free(self.capture_starts);
-        allocator.free(self.capture_ends);
+    fn deinit(self: *SparseSet, allocator: std.mem.Allocator) void {
+        allocator.free(self.dense);
+        allocator.free(self.sparse);
     }
 
-    pub fn clone(self: *const Thread, allocator: std.mem.Allocator) !Thread {
-        const new_thread = try Thread.init(allocator, self.state, self.capture_starts.len);
-        @memcpy(new_thread.capture_starts, self.capture_starts);
-        @memcpy(new_thread.capture_ends, self.capture_ends);
-        return new_thread;
+    inline fn clear(self: *SparseSet) void {
+        self.len = 0;
+    }
+
+    inline fn contains(self: *const SparseSet, s: usize) bool {
+        const i = self.sparse[s];
+        return i < self.len and self.dense[i] == @as(u32, @intCast(s));
+    }
+
+    /// Caller must ensure `!contains(s)`.
+    inline fn add(self: *SparseSet, s: usize) void {
+        self.dense[self.len] = @intCast(s);
+        self.sparse[s] = @intCast(self.len);
+        self.len += 1;
     }
 };
 
-/// Virtual Machine for executing NFA
+/// Virtual Machine for executing the Thompson NFA.
+///
+/// Scratch buffers (thread lists, capture-slot pool, sparse set, capture
+/// output) are allocated once via `initBuffers` and reused across every
+/// `matchAt` call for the lifetime of the VM. A VM is created per top-level
+/// `Regex` call (stack-local) — it is NOT shared across threads.
 pub const VM = struct {
     nfa: *compiler.NFA,
     allocator: std.mem.Allocator,
     num_captures: usize,
     flags: common.CompileFlags,
+
+    // Reusable scratch (owned; allocated in initBuffers, freed in deinit).
+    num_states: usize = 0,
+    region_size: usize = 0, // = 2 * num_captures
+    slots: []usize = &.{},
+    cur: std.ArrayList(Thread) = .empty,
+    next: std.ArrayList(Thread) = .empty,
+    set: SparseSet = .{ .dense = &.{}, .sparse = &.{}, .len = 0 },
+    captures_out: []Capture = &.{},
+    cur_half: u1 = 0,
+    buffers_ready: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, nfa: *compiler.NFA, num_captures: usize, flags: common.CompileFlags) VM {
         return .{
@@ -70,13 +108,46 @@ pub const VM = struct {
         };
     }
 
+    /// Allocate the reusable scratch buffers. Call once before `matchAt`/
+    /// `find`/`isMatch`. After dedup, each thread list holds at most
+    /// `num_states` threads; the slot pool holds two such lists (current +
+    /// next) simultaneously.
+    pub fn initBuffers(self: *VM) !void {
+        if (self.buffers_ready) return;
+        const n = self.nfa.states.items.len;
+        self.num_states = n;
+        self.region_size = 2 * self.num_captures;
+        self.slots = try self.allocator.alloc(usize, @max(1, 2 * n * self.region_size));
+        self.cur = .empty;
+        self.next = .empty;
+        try self.cur.ensureTotalCapacity(self.allocator, @max(1, n));
+        try self.next.ensureTotalCapacity(self.allocator, @max(1, n));
+        self.set = try SparseSet.init(self.allocator, n);
+        self.captures_out = try self.allocator.alloc(Capture, @max(1, self.num_captures));
+        self.buffers_ready = true;
+    }
+
+    pub fn deinit(self: *VM) void {
+        if (!self.buffers_ready) return;
+        self.allocator.free(self.slots);
+        self.cur.deinit(self.allocator);
+        self.next.deinit(self.allocator);
+        self.set.deinit(self.allocator);
+        self.allocator.free(self.captures_out);
+        self.buffers_ready = false;
+    }
+
+    inline fn regionOf(self: *VM, half: u1, idx: usize) []usize {
+        const base = (@as(usize, half) * self.num_states + idx) * self.region_size;
+        return self.slots[base .. base + self.region_size];
+    }
+
     /// Helper to compare characters with case-insensitive support
     fn charsMatch(self: *const VM, pattern_char: u8, input_char: u8) bool {
         if (!self.flags.case_insensitive) {
             return pattern_char == input_char;
         }
 
-        // Convert both to lowercase for comparison
         const p_lower = if (pattern_char >= 'A' and pattern_char <= 'Z')
             pattern_char + ('a' - 'A')
         else
@@ -90,163 +161,183 @@ pub const VM = struct {
         return p_lower == i_lower;
     }
 
-    /// Check if the pattern matches at a specific position in the input
+    /// Add a thread for `state` to `list` (in `half`), deduplicated by state
+    /// via the shared sparse set (strict first-writer-wins, preserving
+    /// priority/leftmost-longest semantics). Capture slots are copied from
+    /// `src` (if given, else cleared) and updated for any capture boundary the
+    /// entered state marks.
+    fn addThread(
+        self: *VM,
+        list: *std.ArrayList(Thread),
+        half: u1,
+        state: compiler.StateId,
+        src: ?[]const usize,
+        cap_start_pos: usize,
+        cap_end_pos: usize,
+    ) void {
+        if (self.set.contains(state)) return;
+        self.set.add(state);
+
+        const idx = list.items.len;
+        const reg = self.regionOf(half, idx);
+        if (src) |s| {
+            @memcpy(reg, s);
+        } else {
+            @memset(reg, NO_SLOT);
+        }
+
+        const st = self.nfa.getState(state);
+        if (st.capture_start) |cap_idx| {
+            if (cap_idx > 0 and cap_idx <= self.num_captures) {
+                reg[cap_idx - 1] = cap_start_pos;
+            }
+        }
+        if (st.capture_end) |cap_idx| {
+            if (cap_idx > 0 and cap_idx <= self.num_captures) {
+                reg[self.num_captures + cap_idx - 1] = cap_end_pos;
+            }
+        }
+
+        list.appendAssumeCapacity(.{ .state = state });
+    }
+
+    fn anchorMatches(self: *VM, anchor_type: anytype, input: []const u8, pos: usize) bool {
+        return switch (anchor_type) {
+            .start_line => if (self.flags.multiline)
+                pos == 0 or (pos > 0 and input[pos - 1] == '\n')
+            else
+                pos == 0,
+            .end_line => if (self.flags.multiline)
+                pos == input.len or (pos < input.len and input[pos] == '\n')
+            else
+                pos == input.len,
+            .start_text => pos == 0,
+            .end_text => pos == input.len,
+            .word_boundary => self.isWordBoundary(input, pos),
+            .non_word_boundary => !self.isWordBoundary(input, pos),
+        };
+    }
+
+    /// Expand epsilon/anchor transitions of every thread already in `list`
+    /// (worklist over the growing list). Dedup via the shared sparse set.
+    fn epsilonClosure(self: *VM, list: *std.ArrayList(Thread), half: u1, input: []const u8, pos: usize) void {
+        var i: usize = 0;
+        while (i < list.items.len) : (i += 1) {
+            const t = list.items[i];
+            const state = self.nfa.getState(t.state);
+            for (state.transitions.items) |transition| {
+                switch (transition.transition_type) {
+                    .epsilon => {
+                        if (self.set.contains(transition.to)) continue;
+                        const src = self.regionOf(half, i);
+                        self.addThread(list, half, transition.to, src, pos, pos);
+                    },
+                    .anchor => {
+                        if (self.anchorMatches(transition.data.anchor, input, pos)) {
+                            if (self.set.contains(transition.to)) continue;
+                            const src = self.regionOf(half, i);
+                            self.addThread(list, half, transition.to, src, pos, pos);
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+
+    fn recordMatch(self: *VM, input: []const u8, reg: []const usize) void {
+        var i: usize = 0;
+        while (i < self.num_captures) : (i += 1) {
+            const cs = reg[i];
+            const ce = reg[self.num_captures + i];
+            if (cs != NO_SLOT and ce != NO_SLOT and cs <= ce and ce <= input.len) {
+                self.captures_out[i] = .{ .start = cs, .end = ce, .text = input[cs..ce] };
+            } else {
+                self.captures_out[i] = .{ .start = 0, .end = 0, .text = input[0..0] };
+            }
+        }
+    }
+
+    /// Check if the pattern matches at a specific position in the input.
+    /// Returns the longest match starting exactly at `start_pos` (greedy),
+    /// matching the previous engine's semantics.
     pub fn matchAt(self: *VM, input: []const u8, start_pos: usize) !?MatchResult {
-        var current_threads: std.ArrayList(Thread) = .empty;
-        defer {
-            for (current_threads.items) |*thread| {
-                thread.deinit(self.allocator);
-            }
-            current_threads.deinit(self.allocator);
-        }
+        std.debug.assert(self.buffers_ready);
 
-        var next_threads: std.ArrayList(Thread) = .empty;
-        defer {
-            for (next_threads.items) |*thread| {
-                thread.deinit(self.allocator);
-            }
-            next_threads.deinit(self.allocator);
-        }
+        self.cur.clearRetainingCapacity();
+        self.next.clearRetainingCapacity();
+        self.set.clear();
+        self.cur_half = 0;
 
-        // Pre-allocate visited array for epsilon closure (reused across iterations)
-        const num_states = self.nfa.states.items.len;
-        const visited_buf = try self.allocator.alloc(bool, num_states);
-        defer self.allocator.free(visited_buf);
-
-        // Start with initial thread at start state
-        var initial_thread = try Thread.init(self.allocator, self.nfa.start_state, self.num_captures);
-
-        // Check if initial state has capture markers
-        const initial_state = self.nfa.getState(self.nfa.start_state);
-        if (initial_state.capture_start) |cap_idx| {
-            if (cap_idx > 0 and cap_idx <= self.num_captures) {
-                initial_thread.capture_starts[cap_idx - 1] = start_pos;
-            }
-        }
-        if (initial_state.capture_end) |cap_idx| {
-            if (cap_idx > 0 and cap_idx <= self.num_captures) {
-                initial_thread.capture_ends[cap_idx - 1] = start_pos;
-            }
-        }
-
-        try current_threads.append(self.allocator, initial_thread);
-
-        // Process epsilon closures for initial state
-        try self.addEpsilonClosure(&current_threads, start_pos, input, visited_buf);
+        // Seed the initial thread at the start state.
+        self.addThread(&self.cur, self.cur_half, self.nfa.start_state, null, start_pos, start_pos);
+        self.epsilonClosure(&self.cur, self.cur_half, input, start_pos);
 
         var pos = start_pos;
-        var last_match: ?MatchResult = null;
+        var have_match = false;
+        var match_end: usize = start_pos;
 
         while (pos <= input.len) {
-            // Check if any thread is in an accepting state - save it but continue for greedy matching
-            for (current_threads.items) |*thread| {
-                const state = self.nfa.getState(thread.state);
-                if (state.is_accepting) {
-                    // Free previous match if any
-                    if (last_match) |*prev| {
-                        self.allocator.free(prev.captures);
-                    }
-
-                    // Save this match (might be overwritten by a longer match)
-                    var captures = try self.allocator.alloc(Capture, self.num_captures);
-                    for (0..self.num_captures) |i| {
-                        if (thread.capture_starts[i]) |cap_start| {
-                            if (thread.capture_ends[i]) |cap_end| {
-                                captures[i] = Capture{
-                                    .start = cap_start,
-                                    .end = cap_end,
-                                    .text = input[cap_start..cap_end],
-                                };
-                            }
-                        }
-                    }
-
-                    last_match = MatchResult{
-                        .start = start_pos,
-                        .end = pos,
-                        .captures = captures,
-                    };
-                    break; // Found at least one, continue to see if we can match more
+            // Accept check: first (highest-priority) accepting thread wins;
+            // a strictly longer match at a later pos overwrites it (greedy).
+            for (self.cur.items, 0..) |t, i| {
+                if (self.nfa.getState(t.state).is_accepting) {
+                    self.recordMatch(input, self.regionOf(self.cur_half, i));
+                    have_match = true;
+                    match_end = pos;
+                    break;
                 }
             }
 
             if (pos >= input.len) break;
 
             const c = input[pos];
+            const nh: u1 = 1 - self.cur_half;
+            self.set.clear();
+            self.next.clearRetainingCapacity();
 
-            // Process all current threads
-            for (current_threads.items) |*thread| {
-                const state = self.nfa.getState(thread.state);
-
+            for (self.cur.items, 0..) |t, i| {
+                const state = self.nfa.getState(t.state);
                 for (state.transitions.items) |transition| {
-                    const matches = switch (transition.transition_type) {
+                    const matched = switch (transition.transition_type) {
                         .char => self.charsMatch(transition.data.char, c),
-                        .any => if (self.flags.dot_all)
-                            true
-                        else
-                            c != '\n',
+                        .any => if (self.flags.dot_all) true else c != '\n',
                         .char_class => transition.data.char_class.matches(c),
-                        .anchor => false, // Anchors don't consume input
-                        .epsilon => false, // Already handled in epsilon closure
+                        .anchor => false,
+                        .epsilon => false,
                     };
-
-                    if (matches) {
-                        var new_thread = try thread.clone(self.allocator);
-                        new_thread.state = transition.to;
-
-                        // Update captures if this state marks a capture boundary
-                        const next_state = self.nfa.getState(transition.to);
-                        if (next_state.capture_start) |cap_idx| {
-                            if (cap_idx > 0 and cap_idx <= self.num_captures) {
-                                new_thread.capture_starts[cap_idx - 1] = pos;
-                            }
-                        }
-                        if (next_state.capture_end) |cap_idx| {
-                            if (cap_idx > 0 and cap_idx <= self.num_captures) {
-                                new_thread.capture_ends[cap_idx - 1] = pos + 1;
-                            }
-                        }
-
-                        try next_threads.append(self.allocator, new_thread);
+                    if (matched) {
+                        const src = self.regionOf(self.cur_half, i);
+                        self.addThread(&self.next, nh, transition.to, src, pos, pos + 1);
                     }
                 }
             }
 
-            // Process epsilon closures for next threads
-            try self.addEpsilonClosure(&next_threads, pos + 1, input, visited_buf);
+            self.epsilonClosure(&self.next, nh, input, pos + 1);
 
-            // Swap thread lists
-            const tmp = current_threads;
-            current_threads = next_threads;
-            next_threads = tmp;
-
-            // Clear next threads for next iteration
-            for (next_threads.items) |*thread| {
-                thread.deinit(self.allocator);
-            }
-            next_threads.clearRetainingCapacity();
+            // Swap current/next.
+            const tmp = self.cur;
+            self.cur = self.next;
+            self.next = tmp;
+            self.cur_half = nh;
 
             pos += 1;
 
-            // No live threads remain. matchAt only ever seeds the start-state
-            // thread (at start_pos), and threads can only be spawned by cloning
-            // existing ones, so once the set is empty no further match can
-            // begin from this start_pos — the longest match found so far
-            // (last_match) is final. Without this break the loop walks every
-            // remaining byte doing nothing; because findAll restarts matchAt
-            // per match, that dead-walk is what makes findAll O(n^2). Any
-            // accepting state reached on the consumed input was already
-            // recorded by the accept check at the top of the loop.
-            if (current_threads.items.len == 0) break;
+            // No live threads remain: no further match can start from this
+            // start_pos, so the longest match found so far is final.
+            if (self.cur.items.len == 0) break;
         }
 
-        // Return the last (longest) match we found
-        return last_match;
+        if (!have_match) return null;
+        return MatchResult{
+            .start = start_pos,
+            .end = match_end,
+            .captures = self.captures_out[0..self.num_captures],
+        };
     }
 
-    /// Find the first match anywhere in the input
+    /// Find the first (leftmost) match anywhere in the input.
     pub fn find(self: *VM, input: []const u8) !?MatchResult {
-        // Try matching at each position
         var pos: usize = 0;
         while (pos <= input.len) : (pos += 1) {
             if (try self.matchAt(input, pos)) |result| {
@@ -258,122 +349,16 @@ pub const VM = struct {
 
     /// Check if the pattern matches anywhere in the input
     pub fn isMatch(self: *VM, input: []const u8) !bool {
-        if (try self.find(input)) |result| {
-            defer {
-                var mut_result = result;
-                mut_result.deinit(self.allocator);
-            }
+        if (try self.find(input)) |_| {
             return true;
         }
         return false;
     }
 
-    /// Add epsilon closure - follow all epsilon transitions
-    /// Uses a pre-allocated visited buffer (boolean array indexed by state ID)
-    /// to avoid HashMap allocation overhead on every call.
-    fn addEpsilonClosure(self: *VM, threads: *std.ArrayList(Thread), pos: usize, input: []const u8, visited: []bool) !void {
-        // Reset visited array
-        @memset(visited, false);
-
-        var i: usize = 0;
-        while (i < threads.items.len) : (i += 1) {
-            // IMPORTANT: Pass thread by value to avoid dangling pointer issues
-            // when ArrayList reallocates during followEpsilons
-            try self.followEpsilons(threads.items[i], threads, visited, pos, input);
-        }
-    }
-
-    fn followEpsilons(
-        self: *VM,
-        thread: Thread,
-        threads: *std.ArrayList(Thread),
-        visited: []bool,
-        pos: usize,
-        input: []const u8,
-    ) !void {
-        if (visited[thread.state]) return;
-        visited[thread.state] = true;
-
-        const state = self.nfa.getState(thread.state);
-
-        for (state.transitions.items) |transition| {
-            switch (transition.transition_type) {
-                .epsilon => {
-                    // Check if we've already visited this state
-                    if (visited[transition.to]) continue;
-
-                    var new_thread = try thread.clone(self.allocator);
-                    new_thread.state = transition.to;
-
-                    // Update captures if this state marks a capture boundary
-                    const next_state = self.nfa.getState(transition.to);
-                    if (next_state.capture_start) |cap_idx| {
-                        if (cap_idx > 0 and cap_idx <= self.num_captures) {
-                            new_thread.capture_starts[cap_idx - 1] = pos;
-                        }
-                    }
-                    if (next_state.capture_end) |cap_idx| {
-                        if (cap_idx > 0 and cap_idx <= self.num_captures) {
-                            new_thread.capture_ends[cap_idx - 1] = pos;
-                        }
-                    }
-
-                    try threads.append(self.allocator, new_thread);
-                    // Don't recurse immediately - let addEpsilonClosure handle it iteratively
-                },
-                .anchor => {
-                    const anchor_type = transition.data.anchor;
-                    // Check if anchor matches at current position
-                    const anchor_matches = switch (anchor_type) {
-                        .start_line => if (self.flags.multiline)
-                            pos == 0 or (pos > 0 and input[pos - 1] == '\n')
-                        else
-                            pos == 0,
-                        .end_line => if (self.flags.multiline)
-                            pos == input.len or (pos < input.len and input[pos] == '\n')
-                        else
-                            pos == input.len,
-                        .start_text => pos == 0,
-                        .end_text => pos == input.len,
-                        .word_boundary => self.isWordBoundary(input, pos),
-                        .non_word_boundary => !self.isWordBoundary(input, pos),
-                    };
-
-                    if (anchor_matches) {
-                        // Check if we've already visited this state
-                        if (visited[transition.to]) continue;
-
-                        var new_thread = try thread.clone(self.allocator);
-                        new_thread.state = transition.to;
-
-                        // Update captures if this state marks a capture boundary
-                        const next_state = self.nfa.getState(transition.to);
-                        if (next_state.capture_start) |cap_idx| {
-                            if (cap_idx > 0 and cap_idx <= self.num_captures) {
-                                new_thread.capture_starts[cap_idx - 1] = pos;
-                            }
-                        }
-                        if (next_state.capture_end) |cap_idx| {
-                            if (cap_idx > 0 and cap_idx <= self.num_captures) {
-                                new_thread.capture_ends[cap_idx - 1] = pos;
-                            }
-                        }
-
-                        try threads.append(self.allocator, new_thread);
-                        // Don't recurse immediately - let addEpsilonClosure handle it iteratively
-                    }
-                },
-                else => {},
-            }
-        }
-    }
-
     fn isWordBoundary(self: *VM, input: []const u8, pos: usize) bool {
         _ = self;
-
         const before_is_word = if (pos > 0) common.CharClasses.word.matches(input[pos - 1]) else false;
         const after_is_word = if (pos < input.len) common.CharClasses.word.matches(input[pos]) else false;
-
         return before_is_word != after_is_word;
     }
 };
@@ -395,11 +380,11 @@ test "vm match literal" {
     try state0.addTransition(compiler.Transition.char('a', s1));
 
     var vm = VM.init(allocator, &nfa, 0, .{});
+    try vm.initBuffers();
+    defer vm.deinit();
     const result = try vm.matchAt("a", 0);
     try std.testing.expect(result != null);
     if (result) |res| {
-        var mut_res = res;
-        defer mut_res.deinit(allocator);
         try std.testing.expectEqual(@as(usize, 0), res.start);
         try std.testing.expectEqual(@as(usize, 1), res.end);
     }
@@ -422,11 +407,11 @@ test "vm find in string" {
     try state0.addTransition(compiler.Transition.char('b', s1));
 
     var vm = VM.init(allocator, &nfa, 0, .{});
+    try vm.initBuffers();
+    defer vm.deinit();
     const result = try vm.find("abc");
     try std.testing.expect(result != null);
     if (result) |res| {
-        var mut_res = res;
-        defer mut_res.deinit(allocator);
         try std.testing.expectEqual(@as(usize, 1), res.start);
         try std.testing.expectEqual(@as(usize, 2), res.end);
     }

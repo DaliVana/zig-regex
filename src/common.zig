@@ -24,8 +24,17 @@ pub const CharRange = struct {
 pub const CharClass = struct {
     ranges: []const CharRange,
     negated: bool = false,
+    /// Optional precomputed 256-bit membership table, with `negated` already
+    /// folded in. When present, `matches` is a single O(1) bit test instead of
+    /// an O(ranges) linear scan — this is the per-byte hot path in the VM.
+    /// Built once at NFA-compile time (see `Transition.charClass`); comptime
+    /// constant classes leave it null and use the range scan.
+    bitmap: ?*const [32]u8 = null,
 
     pub fn matches(self: CharClass, c: Char) bool {
+        if (self.bitmap) |bm| {
+            return (bm[c >> 3] & (@as(u8, 1) << @as(u3, @intCast(c & 7)))) != 0;
+        }
         var found = false;
         for (self.ranges) |range| {
             if (range.contains(c)) {
@@ -34,6 +43,23 @@ pub const CharClass = struct {
             }
         }
         return if (self.negated) !found else found;
+    }
+
+    /// Fill `out` with the post-negation membership bitmap for this class.
+    pub fn fillBitmap(self: CharClass, out: *[32]u8) void {
+        @memset(out, 0);
+        var c: usize = 0;
+        while (c < 256) : (c += 1) {
+            var found = false;
+            for (self.ranges) |range| {
+                if (range.contains(@intCast(c))) {
+                    found = true;
+                    break;
+                }
+            }
+            const member = if (self.negated) !found else found;
+            if (member) out[c >> 3] |= (@as(u8, 1) << @as(u3, @intCast(c & 7)));
+        }
     }
 };
 
