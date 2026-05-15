@@ -301,12 +301,38 @@ pub const Regex = struct {
             try virtual_machine.initBuffers();
             defer virtual_machine.deinit();
 
+            // Literal-prefix prefilter: a match must start with this exact
+            // substring, so skip non-matching regions with memchr/indexOf
+            // instead of trying matchAt at every position. Disabled in
+            // case-insensitive mode (the prefix is case-sensitive bytes).
+            const prefix_opt: ?[]const u8 = if (!self.flags.case_insensitive)
+                self.opt_info.literal_prefix
+            else
+                null;
+
             while (pos <= input.len) {
                 // Leftmost: first position >= pos that matches (longest there).
-                var at = pos;
-                const result = while (at <= input.len) : (at += 1) {
-                    if (try virtual_machine.matchAt(input, at)) |r| break r;
-                } else break;
+                var found: ?vm.MatchResult = null;
+                if (prefix_opt) |p| {
+                    var search_from = pos;
+                    while (std.mem.indexOf(u8, input[search_from..], p)) |rel| {
+                        const cand = search_from + rel;
+                        if (try virtual_machine.matchAt(input, cand)) |r| {
+                            found = r;
+                            break;
+                        }
+                        search_from = cand + 1;
+                    }
+                } else {
+                    var at = pos;
+                    while (at <= input.len) : (at += 1) {
+                        if (try virtual_machine.matchAt(input, at)) |r| {
+                            found = r;
+                            break;
+                        }
+                    }
+                }
+                const result = found orelse break;
 
                 var captures_list = try std.ArrayList([]const u8).initCapacity(allocator, result.captures.len);
                 errdefer captures_list.deinit(allocator);
@@ -553,6 +579,21 @@ pub const Regex = struct {
                             self.vm_state = v;
                         }
                         const virtual_machine = &self.vm_state.?;
+
+                        // Literal-prefix prefilter: skip to the next position
+                        // where the required prefix occurs (memchr), instead of
+                        // trying matchAt at every byte. Case-sensitive only.
+                        if (!self.regex.flags.case_insensitive) {
+                            if (self.regex.opt_info.literal_prefix) |p| {
+                                if (std.mem.indexOf(u8, self.input[self.pos..], p)) |rel| {
+                                    self.pos += rel;
+                                } else {
+                                    self.done = true;
+                                    self.deinit();
+                                    return null;
+                                }
+                            }
+                        }
 
                         if (try virtual_machine.matchAt(self.input, self.pos)) |result| {
                             const adjusted_start = result.start;
